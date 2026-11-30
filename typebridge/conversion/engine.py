@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from threading import RLock
-from typing import Any, Iterable, Mapping, MutableMapping, Sequence
+from typing import Any, Iterable, Mapping, MutableMapping
 
 from ..errors import Invalid
 from ..model import (
@@ -15,13 +15,22 @@ from ..model import (
     flatten_fields,
     get_pointer,
     set_pointer,
-    split_pointer,
     strip_server_fields,
 )
 from ..registry import RegistrySnapshot, VersionDefinition
 
 
 MISSING = object()
+
+# Canonical paths whose value set is larger than what a lossy public version
+# can render.  When a target version cannot represent the held value, the
+# authoritative value is parked in a version-tagged fallback instead of being
+# silently folded into the nearest representable one.
+LOSSY_ENUM_PATHS: Mapping[str, Mapping[str, frozenset[Any]]] = {
+    "/spec/exposure": {
+        "v1": frozenset({"Public", "Private"}),
+    },
+}
 
 
 @dataclass(slots=True, frozen=True)
@@ -93,6 +102,179 @@ class ConversionEngine:
         hub, warnings = self.decode(clean, definition)
         return hub, tuple(warnings)
 
+    def explicit_canonical_paths(
+        self, body: Mapping[str, Any], version: str, snapshot: RegistrySnapshot
+    ) -> frozenset[str]:
+        """Canonical paths the client actually wrote.
+
+        Server-filled defaults are excluded: a field counts only when the
+        request body carried a value at its external path.  Unknown fields
+        are reported at their version-tagged canonical sidecar paths so
+        ownership can follow them as well.
+        """
+        definition = snapshot.version(version)
+        clean = strip_server_fields(body)
+        hub, _warnings = self.decode(clean, definition)
+        result = set(hub.get("_explicit", ()))
+        # Identity metadata is user-authored even though no FieldRule maps it.
+        metadata = clean.get("metadata", {})
+        if isinstance(metadata, Mapping):
+            for meta_path in ("/metadata/name", "/metadata/namespace", "/metadata/labels", "/metadata/annotations"):
+                if get_pointer(clean, meta_path, MISSING) is not MISSING:
+                    result.add(meta_path)
+        for origin_version, fields in hub.get("_unknown", {}).items():
+            for pointer in fields:
+                result.add(f"/_unknown/{origin_version}{pointer}")
+        for pointer in hub.get("_unrepresentable", {}):
+            result.add(pointer)
+        return frozenset(result)
+
+    def changed_external_paths(
+        self,
+        current_hub: Mapping[str, Any],
+        incoming_hub: Mapping[str, Any],
+        version: str,
+        snapshot: RegistrySnapshot,
+    ) -> frozenset[str]:
+        """Canonical paths whose rendered value in ``version`` actually changed.
+
+        A lossy client echoes fields it did not mean to modify.  An explicit
+        field is only a real write when its incoming external projection
+        differs from the projection of the currently held value.  Defaulted
+        echoes and parked-enum projections therefore never claim ownership.
+        """
+        definition = snapshot.version(version)
+        explicit = set(incoming_hub.get("_explicit", ()))
+        parked = self._unrepresentable_view(current_hub)
+        changed: set[str] = set()
+        for rule in definition.fields:
+            if rule.canonical not in explicit:
+                continue
+            incoming_value = get_pointer(incoming_hub, rule.canonical, MISSING)
+            current_value = get_pointer(current_hub, rule.canonical, MISSING)
+            if rule.canonical in parked:
+                authoritative = parked[rule.canonical]
+                current_external = self._normalize_from_canonical(
+                    rule.canonical, authoritative, definition.name
+                )
+            elif current_value is MISSING:
+                current_external = MISSING
+            else:
+                current_external = self._normalize_from_canonical(
+                    rule.canonical, current_value, definition.name
+                )
+            incoming_external = (
+                MISSING
+                if incoming_value is MISSING
+                else self._normalize_from_canonical(rule.canonical, incoming_value, definition.name)
+            )
+            if incoming_external != current_external:
+                changed.add(rule.canonical)
+        # Unknown extensions of this version are claimed whenever present.
+        for origin_version, fields in incoming_hub.get("_unknown", {}).items():
+            if origin_version == version:
+                for pointer in fields:
+                    changed.add(f"/_unknown/{origin_version}{pointer}")
+        return frozenset(changed)
+
+    def merge_replace(
+        self,
+        current_hub: Mapping[str, Any],
+        incoming_hub: Mapping[str, Any],
+        version: str,
+        snapshot: RegistrySnapshot,
+    ) -> dict[str, Any]:
+        """Merge a whole-object replace from a possibly lossy version.
+
+        Only fields the client explicitly wrote participate.  A field the
+        client cannot see (a renamed field it omitted, a v2-only strategy, a
+        parked enum) is carried over untouched rather than removed.  This
+        version's own unknown extensions are replaced wholesale because its
+        clients are authoritative for them; other versions' buckets survive.
+        """
+        definition = snapshot.version(version)
+        merged = deep_copy(current_hub)
+        incoming = deep_copy(incoming_hub)
+        explicit = set(incoming.pop("_explicit", ()))
+        current_parked = self._unrepresentable_view(merged)
+
+        # 1. Only fields the client explicitly wrote participate in a replace
+        #    from a lossy version.  A field the client cannot see (a renamed
+        #    field it omitted, a v2-only strategy, a parked enum) is never
+        #    removed just because the body did not mention it.
+        for rule in definition.fields:
+            if rule.canonical not in explicit:
+                continue
+            incoming_value = get_pointer(incoming, rule.canonical, MISSING)
+            if rule.canonical in current_parked:
+                # The held value is one this version cannot render, so the
+                # external field only carries a lossy projection.  Echoing
+                # that projection back is not an intentional change: compare
+                # in the external value space where both sides are rendered
+                # by this version.
+                authoritative = current_parked[rule.canonical]
+                projected_external = self._normalize_from_canonical(
+                    rule.canonical, authoritative, definition.name
+                )
+                incoming_external = MISSING
+                if incoming_value is not MISSING:
+                    incoming_external = self._normalize_from_canonical(
+                        rule.canonical, incoming_value, definition.name
+                    )
+                if incoming_external == projected_external:
+                    continue
+                # A genuinely different representable write resolves the
+                # ambiguity and clears the parked fallback.
+                if incoming_value is MISSING:
+                    delete_pointer(merged, rule.canonical)
+                    merged.setdefault("_unrepresentable", {}).pop(rule.canonical, None)
+                else:
+                    set_pointer(merged, rule.canonical, incoming_value)
+                    if self._is_renderable(rule.canonical, incoming_value, definition.name):
+                        merged.setdefault("_unrepresentable", {}).pop(rule.canonical, None)
+                continue
+            if incoming_value is MISSING:
+                delete_pointer(merged, rule.canonical)
+            else:
+                set_pointer(merged, rule.canonical, incoming_value)
+            if rule.canonical not in incoming.get("_unrepresentable", {}):
+                merged.setdefault("_unrepresentable", {}).pop(rule.canonical, None)
+
+        # 2. Unknown fields originating from *this* version are replaceable by
+        #    the client: its body is authoritative for its own extensions.
+        merged.setdefault("_unknown", {})[version] = deep_copy(
+            incoming.get("_unknown", {}).get(version, {})
+        )
+
+        # 3. Unknown fields from other versions and canonical-only state are
+        #    invisible to this client and therefore survive verbatim.
+        for origin_version, fields in incoming.get("_unknown", {}).items():
+            if origin_version == version:
+                continue
+            merged.setdefault("_unknown", {})[origin_version] = deep_copy(fields)
+
+        # 4. Parked fallbacks the representation carried join the parked set.
+        #    Parked values for fields the client explicitly wrote are kept
+        #    because the rendered value cannot represent them.
+        for pointer, value in incoming.get("_unrepresentable", {}).items():
+            merged.setdefault("_unrepresentable", {})[pointer] = deep_copy(value)
+
+        self._drop_empty_buckets(merged)
+        merged["_explicit"] = sorted(explicit)
+        return merged
+
+    @staticmethod
+    def _drop_empty_buckets(hub: MutableMapping[str, Any]) -> None:
+        for bucket_name in ("_unknown", "_unrepresentable"):
+            bucket = hub.get(bucket_name)
+            if isinstance(bucket, MutableMapping):
+                for origin in list(bucket):
+                    child = bucket[origin]
+                    if isinstance(child, MutableMapping) and not child:
+                        del bucket[origin]
+                if not bucket:
+                    del hub[bucket_name]
+
     def project_canonical(
         self, hub: Mapping[str, Any], version: str, snapshot: RegistrySnapshot
     ) -> tuple[dict[str, Any], tuple[str, ...]]:
@@ -101,9 +283,10 @@ class ConversionEngine:
         return result, tuple(warnings)
 
     def decode(self, source: Mapping[str, Any], definition: VersionDefinition) -> tuple[dict[str, Any], list[str]]:
-        hub: dict[str, Any] = {"metadata": {}, "spec": {}, "status": {}, "_unknown": {}}
+        hub: dict[str, Any] = {"metadata": {}, "spec": {}, "status": {}, "_unknown": {}, "_unrepresentable": {}}
         warnings: list[str] = []
         consumed: set[str] = set()
+        explicit: set[str] = set()
         for rule in definition.fields:
             value = get_pointer(source, rule.external, MISSING)
             if value is MISSING:
@@ -118,6 +301,8 @@ class ConversionEngine:
                     warnings.append(f"defaulted {rule.external}")
                 else:
                     continue
+            else:
+                explicit.add(rule.canonical)
             value = self._normalize_to_canonical(rule.canonical, value, definition.name)
             set_pointer(hub, rule.canonical, value)
             consumed.add(rule.external)
@@ -132,12 +317,18 @@ class ConversionEngine:
                 )
             for origin_version, fields in sidecar.items():
                 if not isinstance(fields, Mapping):
-                    raise Invalid("unknown field version bucket must be an object", version=origin_version)
+                    raise Invalid("unknown field sidecar bucket must be an object", version=origin_version)
                 if origin_version == "canonical":
                     for pointer, value in fields.items():
                         if not isinstance(pointer, str) or not pointer.startswith("/"):
                             raise Invalid("canonical sidecar key must be a JSON pointer", path=pointer)
                         set_pointer(hub, pointer, value)
+                    continue
+                if origin_version == "unrepresentable":
+                    for pointer, value in fields.items():
+                        if not isinstance(pointer, str) or not pointer.startswith("/"):
+                            raise Invalid("unrepresentable sidecar key must be a JSON pointer", path=pointer)
+                        hub["_unrepresentable"][pointer] = deep_copy(value)
                     continue
                 bucket = hub["_unknown"].setdefault(str(origin_version), {})
                 for pointer, value in fields.items():
@@ -145,6 +336,12 @@ class ConversionEngine:
                         raise Invalid("unknown field key must be a JSON pointer", path=pointer)
                     bucket[pointer] = deep_copy(value)
         consumed.add(definition.unknown_field_path)
+
+        # An authoritative fallback always wins over the lossy rendered value:
+        # a v1 boolean cannot distinguish Private from Cluster, so the parked
+        # enum is restored whenever this version reads the object back.
+        for pointer, fallback in hub["_unrepresentable"].items():
+            set_pointer(hub, pointer, deep_copy(fallback))
 
         for pointer, value in flatten_fields(source).items():
             if pointer.startswith("/metadata/") and pointer.split("/")[-1] in {
@@ -157,16 +354,21 @@ class ConversionEngine:
                 "managedFields",
             }:
                 continue
+            # An empty container is structural scaffolding, not an unknown
+            # user field: skipping it keeps round trips free of noise.
+            if isinstance(value, Mapping) and not value:
+                continue
             if any(self._contains_pointer(root, pointer) for root in consumed):
                 continue
             bucket = hub["_unknown"].setdefault(definition.name, {})
             bucket[pointer] = deep_copy(value)
+        hub["_explicit"] = sorted(explicit)
         return hub, warnings
 
     def encode(self, hub: Mapping[str, Any], definition: VersionDefinition) -> tuple[dict[str, Any], list[str]]:
         output: dict[str, Any] = {"metadata": {}, "spec": {}, "status": {}}
         warnings: list[str] = []
-        rendered_canonical: set[str] = set()
+        unrepresentable = self._unrepresentable_view(hub)
         for rule in definition.fields:
             value = get_pointer(hub, rule.canonical, MISSING)
             if value is MISSING:
@@ -183,7 +385,10 @@ class ConversionEngine:
                     continue
             value = self._normalize_from_canonical(rule.canonical, value, definition.name)
             set_pointer(output, rule.external, value)
-            rendered_canonical.add(rule.canonical)
+            if rule.canonical in unrepresentable:
+                warnings.append(
+                    f"{definition.name} cannot render {rule.canonical}; authoritative value kept in sidecar"
+                )
 
         unknown: dict[str, dict[str, Any]] = {}
         raw_unknown = hub.get("_unknown", {})
@@ -206,10 +411,47 @@ class ConversionEngine:
                 if any(self._contains_pointer(known, pointer) for known in known_canonical):
                     continue
                 unknown.setdefault("canonical", {})[pointer] = deep_copy(value)
+
+        parked = {
+            pointer: deep_copy(get_pointer(hub, pointer))
+            for pointer in self._unrepresentable_view(hub)
+            if not self._is_renderable(pointer, get_pointer(hub, pointer), definition.name)
+        }
+        # Also park authoritative values this version cannot render even when
+        # no fallback existed yet (first projection into a lossy version).
+        for rule in definition.fields:
+            value = get_pointer(hub, rule.canonical, MISSING)
+            if value is MISSING or rule.canonical in parked:
+                continue
+            if not self._is_renderable(rule.canonical, value, definition.name):
+                parked[rule.canonical] = deep_copy(value)
+        if parked:
+            unknown["unrepresentable"] = parked
         if unknown:
             set_pointer(output, definition.unknown_field_path, unknown)
         self._prune_empty(output)
         return output, warnings
+
+    @staticmethod
+    def _unrepresentable_view(hub: Mapping[str, Any]) -> dict[str, Any]:
+        raw = hub.get("_unrepresentable", {})
+        if not raw:
+            return {}
+        if not isinstance(raw, Mapping):
+            raise Invalid("canonical unrepresentable sidecar must be an object")
+        view: dict[str, Any] = {}
+        for pointer, value in raw.items():
+            if not isinstance(pointer, str) or not pointer.startswith("/"):
+                raise Invalid("unrepresentable sidecar key must be a JSON pointer", path=str(pointer))
+            view[pointer] = value
+        return view
+
+    @staticmethod
+    def _is_renderable(canonical_path: str, value: Any, version: str) -> bool:
+        allowed = LOSSY_ENUM_PATHS.get(canonical_path, {}).get(version)
+        if allowed is None:
+            return True
+        return value in allowed
 
     def translate_paths(
         self,

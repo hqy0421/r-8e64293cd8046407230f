@@ -7,6 +7,8 @@ TypeBridge is a runnable Kubernetes-style resource API for studying a hard contr
 - Every resource has a stable UID, a semantic generation, a globally monotonic `resourceVersion`, a physical `storageVersion`, and the registry revision that interpreted its bytes.
 - The immutable registry snapshot selects one storage version and a deterministic conversion path. Equal-cost graph ambiguity is rejected.
 - Unknown fields travel in a version-tagged sidecar. A v1 update does not erase v2-only state, and conversion receipts expose the exact input/output hashes and path.
+- A lossy replace merges on the canonical hub: only fields the client explicitly wrote participate, so a v1 PUT that cannot see `spec.strategy` or a vendor extension leaves them byte-identical. Values a version cannot render (the v2 `Cluster` exposure, which has no v1 boolean) are parked in an `unrepresentable` sidecar bucket; echoing their lossy projection back is never treated as a write, while a genuinely different value resolves the fallback.
+- Server-filled defaults render on reads but are never recorded as field ownership or confused with user writes. Explicit writes that happen to equal a default are still treated as writes.
 - Field ownership is decided on canonical paths. External paths such as v1 `/spec/size` and v2 `/spec/replicas` therefore conflict as the same field.
 - A resource mutation, owner-set replacement, and persistent watch event share one SQLite transaction. A configured failure after the resource write rolls the entire operation back.
 - A watch event stores the object and owner snapshot at commit time. Later ownership transfers do not rewrite history.

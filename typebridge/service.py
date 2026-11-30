@@ -15,7 +15,6 @@ from .model import (
     deep_copy,
     resource_envelope,
     spec_hash,
-    strip_server_fields,
 )
 from .ownership import OwnershipManager
 from .registry import Registry, RegistrySnapshot, default_registry_mapping
@@ -117,6 +116,7 @@ class TypeBridgeService:
         storage = snapshot.storage_version
         projected = self.converter.convert(body, api_version, storage, snapshot)
         canonical, _ = self.converter.canonicalize(body, api_version, snapshot)
+        explicit_paths = self.converter.explicit_canonical_paths(body, api_version, snapshot)
         with self.database.transaction() as tx:
             if tx.get_resource(key) is not None:
                 raise Conflict("resource already exists", namespace=namespace, name=name)
@@ -126,12 +126,16 @@ class TypeBridgeService:
                 registry_revision=snapshot.revision,
                 object=projected.object,
             )
-            owners = self.ownership.update(
-                canonical=canonical,
-                owners=(),
-                manager=field_manager,
-                api_version=api_version,
-            )
+            if field_manager is not None:
+                owner = self.ownership.claim_explicit(
+                    explicit_paths=explicit_paths,
+                    canonical=canonical,
+                    manager=field_manager,
+                    api_version=api_version,
+                )
+                owners = (owner,) if owner.canonical_fields else ()
+            else:
+                owners = ()
             tx.replace_owners(key, owners)
             self._maybe_fault(tx, "after_resource_before_event")
             tx.append_event(
@@ -169,8 +173,8 @@ class TypeBridgeService:
         if body_name != name:
             raise Invalid("body metadata.name does not match request path", bodyName=body_name, pathName=name)
         storage = snapshot.storage_version
-        projected = self.converter.convert(body, api_version, storage, snapshot)
-        canonical, _ = self.converter.canonicalize(body, api_version, snapshot)
+        incoming_canonical, _ = self.converter.canonicalize(body, api_version, snapshot)
+        explicit_paths = self.converter.explicit_canonical_paths(body, api_version, snapshot)
         with self.database.transaction() as tx:
             current = tx.require_resource(key)
             if current.resource_version != expected_resource_version:
@@ -179,12 +183,27 @@ class TypeBridgeService:
                     expectedResourceVersion=str(expected_resource_version),
                     currentResourceVersion=str(current.resource_version),
                 )
+            current_snapshot = self._snapshot_for_record(current)
             current_canonical, _ = self.converter.canonicalize(
-                current.object, current.storage_version, self._snapshot_for_record(current)
+                current.object, current.storage_version, current_snapshot
             )
-            generation = current.generation + (1 if spec_hash(canonical) != spec_hash(current_canonical) else 0)
-            owners = self.ownership.update(
-                canonical=canonical,
+            # A lossy client replace must not erase state it cannot see:
+            # merge on the canonical hub instead of overwriting storage bytes.
+            merged_canonical = self.converter.merge_replace(
+                current_canonical, incoming_canonical, api_version, snapshot
+            )
+            changed_paths = self.converter.changed_external_paths(
+                current_canonical, incoming_canonical, api_version, snapshot
+            )
+            projected, encode_warnings = self.converter.project_canonical(
+                merged_canonical, storage, snapshot
+            )
+            generation = current.generation + (
+                1 if spec_hash(merged_canonical) != spec_hash(current_canonical) else 0
+            )
+            owners = self.ownership.replace_owned(
+                explicit_paths=changed_paths,
+                merged_canonical=merged_canonical,
                 owners=tx.list_owners(key),
                 manager=field_manager,
                 api_version=api_version,
@@ -194,7 +213,7 @@ class TypeBridgeService:
                 expected_resource_version=current.resource_version,
                 storage_version=storage,
                 registry_revision=snapshot.revision,
-                object=projected.object,
+                object=projected,
                 generation=generation,
             )
             tx.replace_owners(key, owners)
@@ -211,10 +230,16 @@ class TypeBridgeService:
                 source="api-replace",
                 semantic_change=True,
             )
+        receipt = {
+            "sourceVersion": api_version,
+            "targetVersion": storage,
+            "registryRevision": snapshot.revision,
+            "warnings": list(encode_warnings),
+        }
         return MutationResult(
             object=self._render(record, owners, api_version, snapshot),
             event_type="MODIFIED",
-            conversion=projected.receipt.as_dict(),
+            conversion=receipt,
         )
 
     def apply(
